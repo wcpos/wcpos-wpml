@@ -8,6 +8,8 @@
 namespace WCPOS\WPML;
 
 use WCPOS\WooCommercePOS\Services\Settings as WCPOS_Settings;
+use WCPOS\WooCommercePOS\Sync\Digest_Index as WCPOS_Digest_Index;
+use WCPOS\WooCommercePOS\Sync\Store_Scope as WCPOS_Store_Scope;
 use WCPOS\WooCommercePOSPro\Services\Stores as WCPOS_Pro_Stores;
 use WP_Query;
 use WP_REST_Request;
@@ -21,6 +23,13 @@ class Plugin {
 	 * @var self|null
 	 */
 	private static $instance = null;
+
+	/**
+	 * True once the WPML translations table was found. Only a positive answer is cached.
+	 *
+	 * @var bool
+	 */
+	private $translations_table_exists = false;
 
 	/**
 	 * @return self
@@ -48,6 +57,9 @@ class Plugin {
 
 		// WCPOS Pro: store-edit UI extension.
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_store_edit_assets' ), 20 );
+
+		// WCPOS free: scope the integrity digest id-space to the pull language.
+		add_action( 'plugins_loaded', array( $this, 'register_digest_scope' ), 20 );
 	}
 
 	/**
@@ -254,6 +266,85 @@ class Plugin {
 			) . ';',
 			'before'
 		);
+	}
+
+	/**
+	 * Register the digest scope filter when WCPOS free has the digest scope seam.
+	 *
+	 * Older WCPOS free versions never apply the filter, so nothing is registered there.
+	 */
+	public function register_digest_scope(): void {
+		if ( ! method_exists( WCPOS_Digest_Index::class, 'product_scope_sql' ) ) {
+			return;
+		}
+
+		$callback = array( $this, 'filter_digest_scope_sql' );
+		if ( 10 === has_filter( 'wcpos_product_digest_scope_sql', $callback ) ) {
+			return;
+		}
+
+		add_filter( 'wcpos_product_digest_scope_sql', $callback, 10, 2 );
+	}
+
+	/**
+	 * Scope the WCPOS integrity digest id-space to the language the hydrated pull serves.
+	 *
+	 * The products and variations pull is language-filtered (`lang`), so the digest scan, drill-down,
+	 * listing and fast path must leave out rows of other languages; otherwise their stored digests,
+	 * which WCML can make stale by writing translations through direct SQL, drift for good.
+	 *
+	 * The language comes from the same resolution as the pull, for the store of the current WCPOS
+	 * request. Rows with no WPML translation row stay in scope. A variation whose parent product is in
+	 * another language is out of scope, even when it has no translation row of its own.
+	 *
+	 * @param string $scope   SQL predicate from earlier callbacks, '' for none.
+	 * @param string $id_expr Qualified SQL expression for the product or variation ID.
+	 *
+	 * @return string
+	 */
+	public function filter_digest_scope_sql( $scope, $id_expr ): string {
+		global $wpdb;
+
+		$scope   = (string) $scope;
+		$id_expr = (string) $id_expr;
+
+		if ( ! $this->is_wpml_supported() ) {
+			return $scope;
+		}
+
+		$request = new WP_REST_Request( 'GET', '/wc/v3/products' );
+		if ( class_exists( WCPOS_Store_Scope::class ) && null !== WCPOS_Store_Scope::current() ) {
+			$request->set_param( 'store_id', WCPOS_Store_Scope::current() );
+		}
+
+		$language = $this->resolve_request_language( $request );
+		if ( '' === $language ) {
+			return $scope;
+		}
+
+		$table = $wpdb->prefix . 'icl_translations';
+		if ( ! $this->translations_table_exists ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Schema probe; a positive answer is cached on the instance.
+			$found = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) ) );
+			if ( null === $found ) {
+				return $scope;
+			}
+			$this->translations_table_exists = true;
+		}
+
+		$lang   = esc_sql( $language );
+		$clause = "NOT EXISTS ( SELECT 1 FROM {$table} wcpos_wpml_tr"
+			. " WHERE wcpos_wpml_tr.element_id = {$id_expr}"
+			. " AND wcpos_wpml_tr.element_type IN ('post_product','post_product_variation')"
+			. " AND wcpos_wpml_tr.language_code <> '{$lang}' )"
+			. " AND NOT EXISTS ( SELECT 1 FROM {$wpdb->posts} wcpos_wpml_var"
+			. " JOIN {$table} wcpos_wpml_ptr ON wcpos_wpml_ptr.element_id = wcpos_wpml_var.post_parent"
+			. " WHERE wcpos_wpml_var.ID = {$id_expr}"
+			. " AND wcpos_wpml_var.post_type = 'product_variation'"
+			. " AND wcpos_wpml_ptr.element_type = 'post_product'"
+			. " AND wcpos_wpml_ptr.language_code <> '{$lang}' )";
+
+		return '' === $scope ? $clause : "({$scope}) AND {$clause}";
 	}
 
 	/**
